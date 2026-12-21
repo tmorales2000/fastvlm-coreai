@@ -25,7 +25,18 @@ NOTES:
   - The HF model uses trust_remote_code=True (runs llava_qwen.py)
   - Uses the model's own Qwen2 ChatML chat template from tokenizer_config.json
     which matches FastVLM's training format exactly
+  - Image preprocessing defaults to the checkpoint config's image_aspect_ratio
+    ("pad" for FastVLM), matching FastVLM's training and ml-fastvlm's predict.py:
+    expand2square onto a black canvas, image centred, then resize to 1024.
+    Pass --image-strategy center_crop to reproduce the Hugging Face model card
+    example, which calls the image processor directly and centre-crops.
   - Output is the ground truth for verifying CoreAI export quality
+
+  # A/B the two preprocessing strategies on a non-square image:
+  python scripts/run_hf_fastvlm.py --variant 0.5b --image ~/portrait.jpeg \
+    --prompt "Describe this image." --image-strategy pad
+  python scripts/run_hf_fastvlm.py --variant 0.5b --image ~/portrait.jpeg \
+    --prompt "Describe this image." --image-strategy center_crop
 """
 
 import argparse
@@ -50,6 +61,10 @@ def main():
                         help="Sampling temperature. 0 = greedy (default, recommended for benchmarking)")
     parser.add_argument("--device", choices=["cpu", "mps"], default="mps",
                         help="Device to run on. Default: mps (GPU on Apple Silicon). Use cpu if mps fails.")
+    parser.add_argument("--image-strategy", choices=["pad", "center_crop"], default=None,
+                        help="Default: the checkpoint config's image_aspect_ratio "
+                             "('pad' for FastVLM, matching training and ml-fastvlm's predict.py). "
+                             "center_crop reproduces the Hugging Face model card example.")
     args = parser.parse_args()
 
     variant     = resolve_variant(args.variant)
@@ -124,13 +139,34 @@ def main():
         model = model.to("mps")
     print(f"[INFO] Model loaded in {time.time()-t0:.1f}s")
 
-    # Use the model's own image processor (loaded from model_cfg["image_cfg"])
-    # This handles FastVLM's pad aspect ratio and exact preprocessing correctly.
+    # FastVLM was trained with LLaVA's image_aspect_ratio "pad": expand2square onto a canvas
+    # filled with image_mean * 255 (black, since FastVLM's mean is 0), image centred, then the
+    # CLIP processor resizes to 1024 (its centre crop is then a no-op). This mirrors
+    # ml-fastvlm's llava/mm_utils.py process_images. Calling the processor directly, as the
+    # Hugging Face model card does, centre-crops non-square images instead.
     image_processor = model.get_vision_tower().image_processor
+    strategy = args.image_strategy or getattr(config, "image_aspect_ratio", "pad")
+    if strategy not in ("pad", "center_crop"):
+        # LLaVA's process_images sends anything other than "pad" (e.g. "square") straight
+        # to the processor, which centre-crops.
+        print(f"[INFO] Config image_aspect_ratio is {strategy!r}; processor default is center_crop")
+        strategy = "center_crop"
 
-    # Process image
+    def expand2square(pil_img, background_color):
+        width, height = pil_img.size
+        if width == height:
+            return pil_img
+        side = max(width, height)
+        result = Image.new(pil_img.mode, (side, side), background_color)
+        result.paste(pil_img, ((side - width) // 2, (side - height) // 2))
+        return result
+
     image = Image.open(args.image).convert("RGB")
+    if strategy == "pad":
+        fill = tuple(int(x * 255) for x in image_processor.image_mean)
+        image = expand2square(image, fill)
     pixel_values = image_processor(images=image, return_tensors="pt")["pixel_values"]
+    print(f"[INFO] Image strategy: {strategy}")
 
     # Build prompt using the model's chat template from tokenizer_config.json.
     # This is the correct contract the model was trained on — Qwen2 ChatML format.
